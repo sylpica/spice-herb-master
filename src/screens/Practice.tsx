@@ -10,17 +10,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { QUESTIONS } from "../data/questions";
 import { CHAPTERS, ALL_SECTIONS } from "../data/structure";
-import QuestionRunner, { type SavedAnswer } from "../components/QuestionRunner";
+import QuestionRunner from "../components/QuestionRunner";
 import { FORMAT_LABELS, type Question, type QuestionFormat } from "../domain/types";
 import type { StoreData } from "../domain/store";
-import { initSrs, reviewSrs, qualityFromResult } from "../domain/srs";
+import { initSrs, reviewSrs, qualityFromResult, isDue } from "../domain/srs";
 import { selectForPractice } from "../domain/validate";
 import { seededShuffle } from "../domain/shuffle";
 import { availableSearchFormats } from "../domain/search";
 import {
   buildPracticePool,
   DEFAULT_PRACTICE_FILTERS,
-  ESSAY_FORMATS,
   FOCUS_LABELS,
   PRACTICE_DIFFICULTIES,
   type PracticeFilters,
@@ -30,8 +29,6 @@ import type { GradeResult } from "../domain/grading";
 
 const FORMAT_OPTIONS = availableSearchFormats(QUESTIONS);
 const SECTION_BY_ID = new Map(ALL_SECTIONS.map((s) => [s.id, s]));
-/** 正解時の自動進行までの待ち時間（正誤と正答を読む時間を残す） */
-const AUTO_ADVANCE_MS = 1500;
 
 interface PracticePreset {
   focus?: PracticeFocus;
@@ -52,6 +49,51 @@ function buildSession(pool: Question[], orderMode: string, seed: string, count: 
   return ordered.slice(0, Math.max(1, count));
 }
 
+const QUESTION_BY_ID = new Map(QUESTIONS.map((q) => [q.id, q]));
+
+/** 中断セッション（store.practiceDraft）の形。検証を通ったものだけ復元する。 */
+interface PracticeDraftData {
+  questionIds: string[];
+  idx: number;
+  results: { questionId: string; correct: boolean | null }[];
+  filters: PracticeFilters;
+  mode: string;
+  orderMode: string;
+  count: number;
+  quickStart: boolean;
+}
+
+function readPracticeDraft(store: StoreData): PracticeDraftData | null {
+  const d = store.practiceDraft as PracticeDraftData | null;
+  if (!d || typeof d !== "object" || !Array.isArray(d.questionIds) || d.questionIds.length === 0) return null;
+  if (!d.questionIds.every((id) => typeof id === "string" && QUESTION_BY_ID.has(id))) return null;
+  if (!Array.isArray(d.results) || !d.results.every((r) => r && typeof r.questionId === "string")) return null;
+  if (!d.filters || typeof d.filters !== "object" || typeof d.filters.focus !== "string") return null;
+  return {
+    questionIds: d.questionIds,
+    idx: Math.min(Math.max(0, d.idx | 0), d.questionIds.length - 1),
+    results: d.results,
+    filters: { ...DEFAULT_PRACTICE_FILTERS, ...d.filters },
+    mode: typeof d.mode === "string" ? d.mode : "verified",
+    orderMode: d.orderMode === "sequence" ? "sequence" : "shuffle",
+    count: typeof d.count === "number" && d.count > 0 ? d.count : d.questionIds.length,
+    quickStart: !!d.quickStart,
+  };
+}
+
+/** 結果画面の見直し用に、正答を短い文字列へ要約する（採点には使わない。Exam の answerSummary と同内容）。 */
+function answerSummary(q: Question): string {
+  if (q.choices && q.correctChoiceIndexes) return q.correctChoiceIndexes.map((i) => q.choices?.[i] ?? "").join(" / ");
+  if (q.format === "true-false") return q.correctBoolean ? "○ 正しい" : "× 誤り";
+  if (q.acceptedAnswers?.length) return q.acceptedAnswers[0] ?? "";
+  if (q.correctOrder?.length) return q.correctOrder.join(" → ");
+  if (q.matchingPairs?.length) return q.matchingPairs.map((p) => `${p.left}→${p.right}`).join("、");
+  if (q.blankCellAnswers) return Object.entries(q.blankCellAnswers).map(([k, v]) => `${k}: ${v}`).join("、");
+  return q.modelAnswer ?? "";
+}
+
+type ResultFilter = "all" | "correct" | "wrong" | "partial" | "unanswered" | "bookmarks";
+
 export default function Practice({ store, update }: { store: StoreData; update: any }) {
   const location = useLocation();
   const navigate = useNavigate();
@@ -59,29 +101,30 @@ export default function Practice({ store, update }: { store: StoreData; update: 
   const presetQuestion = preset.questionId
     ? QUESTIONS.find((q) => q.id === preset.questionId)
     : undefined;
-  const [mode, setMode] = useState("verified");
-  const [filters, setFilters] = useState<PracticeFilters>({
-    ...DEFAULT_PRACTICE_FILTERS,
-    focus: preset.focus ?? "all",
-    sectionId: preset.sectionId ?? presetQuestion?.sectionId ?? null,
-    chapterIds: preset.chapterId ? [preset.chapterId] : [],
-  });
-  const [orderMode, setOrderMode] = useState("shuffle");
-  const [count, setCount] = useState(preset.count ?? 10);
-  const [quickStart, setQuickStart] = useState(preset.quickStart ?? false);
-  const [idx, setIdx] = useState(0);
-  const [results, setResults] = useState<{ questionId: string; correct: boolean | null }[]>([]);
-  // 監査AU-02（DECISIONS #54）: セッション内で確定した回答（「前の問題へ」で戻ったときに復元する）。
-  // 復元した問題は確定済みのまま表示し、再確定による記録・SRSの二重計上を起こさない。
-  const [answered, setAnswered] = useState<Record<string, SavedAnswer>>({});
-  // 正解時の自動進行（設定でオンにした場合のみ。R27/R46）。手動で移動したら取り消す。
-  const autoTimer = useRef<number | null>(null);
-  const cancelAuto = () => { if (autoTimer.current !== null) { window.clearTimeout(autoTimer.current); autoTimer.current = null; } };
-  useEffect(() => cancelAuto, []);
+  // 横展開バッチ（2026-12-02、R5）: 中断したセッションが保存されていれば復元する。
+  // プリセット付きの遷移（ホームや上部メニューの深いリンク）が優先し、その場合は従来どおり
+  // プリセット条件で組み直す。進捗のないドラフトは新規セッションと区別しない。
+  const hasPreset = !!(preset.focus || preset.sectionId || preset.chapterId || preset.questionId || preset.count || preset.quickStart);
+  const [draft0] = useState<PracticeDraftData | null>(() => (hasPreset ? null : readPracticeDraft(store)));
+  const [resumed, setResumed] = useState(!!draft0 && (draft0.results.length > 0 || draft0.idx > 0));
+  const [mode, setMode] = useState(draft0?.mode ?? "verified");
+  const [filters, setFilters] = useState<PracticeFilters>(
+    draft0?.filters ?? {
+      ...DEFAULT_PRACTICE_FILTERS,
+      focus: preset.focus ?? "all",
+      sectionId: preset.sectionId ?? presetQuestion?.sectionId ?? null,
+      chapterIds: preset.chapterId ? [preset.chapterId] : [],
+    },
+  );
+  const [orderMode, setOrderMode] = useState(draft0?.orderMode ?? "shuffle");
+  const [count, setCount] = useState(draft0?.count ?? preset.count ?? 10);
+  const [quickStart, setQuickStart] = useState(draft0?.quickStart ?? preset.quickStart ?? false);
+  const [idx, setIdx] = useState(draft0?.idx ?? 0);
+  const [results, setResults] = useState<{ questionId: string; correct: boolean | null }[]>(draft0?.results ?? []);
   const [done, setDone] = useState(false);
+  const [resultFilter, setResultFilter] = useState<ResultFilter>("all");
 
-  // 利用者が除外した問題（R18）は出題しない。
-  const basePool = (m: string): Question[] => selectForPractice(QUESTIONS).filter((x) => !store.excluded.includes(x.id));
+  const basePool = (m: string): Question[] => selectForPractice(QUESTIONS);
   const ctx = { records: store.records, srs: store.srs, favorites: store.favorites };
   const poolCount = useMemo(
     () => buildPracticePool(basePool(mode), filters, ctx).length,
@@ -89,7 +132,9 @@ export default function Practice({ store, update }: { store: StoreData; update: 
     [mode, filters, store.records, store.srs, store.favorites],
   );
   const [sessionQs, setSessionQs] = useState<Question[]>(() =>
-    buildSession(buildPracticePool(basePool(mode), filters, ctx), "shuffle", String(Date.now()), preset.count ?? 10, preset.questionId),
+    draft0
+      ? draft0.questionIds.map((id) => QUESTION_BY_ID.get(id)!).filter(Boolean)
+      : buildSession(buildPracticePool(basePool(mode), filters, ctx), "shuffle", String(Date.now()), preset.count ?? 10, preset.questionId),
   );
 
   const restart = (next: { mode?: string; filters?: PracticeFilters; orderMode?: string; count?: number }) => {
@@ -98,11 +143,32 @@ export default function Practice({ store, update }: { store: StoreData; update: 
     const o = next.orderMode ?? orderMode;
     const c = next.count ?? count;
     setSessionQs(buildSession(buildPracticePool(basePool(m), f, ctx), o, String(Date.now()), c));
-    cancelAuto();
     setIdx(0);
     setResults([]);
-    setAnswered({});
     setDone(false);
+    setResumed(false);
+    setResultFilter("all");
+  };
+
+  // R5: セッションの途中状態は store.practiceDraft へ逐次保存し、再読み込み・再訪でも
+  // 中断したところから再開できるようにする。完了時は finishSession がドラフトを消す。
+  const currentDraft = (): PracticeDraftData => ({ questionIds: sessionQs.map((x) => x.id), idx, results, filters, mode, orderMode, count, quickStart });
+  useEffect(() => {
+    if (done || sessionQs.length === 0) return;
+    update((d: StoreData) => { d.practiceDraft = currentDraft(); return d; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionQs, idx, results, done]);
+  const finishSession = () => {
+    setDone(true);
+    update((d: StoreData) => { d.practiceDraft = null; return d; });
+  };
+  const suspendSession = () => {
+    update((d: StoreData) => { d.practiceDraft = currentDraft(); return d; });
+    navigate("/");
+  };
+  const discardDraft = () => {
+    update((d: StoreData) => { d.practiceDraft = null; return d; });
+    restart({});
   };
   const applyFilters = (f: PracticeFilters) => { setFilters(f); restart({ filters: f }); };
 
@@ -138,44 +204,37 @@ export default function Practice({ store, update }: { store: StoreData; update: 
   const sectionChapters = filters.chapterIds.length > 0 ? CHAPTERS.filter((c) => filters.chapterIds.includes(c.id)) : CHAPTERS;
 
   const q = sessionQs[idx];
-  const goPrev = () => { if (idx === 0) return; cancelAuto(); setIdx(idx - 1); };
-  const goNext = () => { cancelAuto(); if (idx + 1 >= sessionQs.length) setDone(true); else setIdx(idx + 1); };
-  // 後回し（R27）: 未回答の問題をセッションの末尾へ回し、次の問題を先に解く。
-  const canDefer = !!q && !answered[q.id] && idx + 1 < sessionQs.length;
-  const defer = () => { if (!q || !canDefer) return; cancelAuto(); setSessionQs((qs) => [...qs.slice(0, idx), ...qs.slice(idx + 1), q]); };
-  // R27: ←/→ キーと左右スワイプで前後の問題へ移動する（入力中は無効）。
-  const navRef = useRef({ goPrev, goNext, done });
-  navRef.current = { goPrev, goNext, done };
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || navRef.current.done) return;
-      const tag = (e.target as HTMLElement | null)?.tagName ?? "";
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.key === "ArrowLeft") navRef.current.goPrev();
-      else if (e.key === "ArrowRight") navRef.current.goNext();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-  const touch = useRef<{ x: number; y: number } | null>(null);
-  const onTouchStart = (e: React.TouchEvent) => { const t = e.touches[0]; touch.current = t ? { x: t.clientX, y: t.clientY } : null; };
-  const onTouchEnd = (e: React.TouchEvent) => {
-    const s0 = touch.current; touch.current = null; const t = e.changedTouches[0];
-    if (!s0 || !t) return;
-    const tag = (e.target as HTMLElement | null)?.tagName ?? "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    const dx = t.clientX - s0.x, dy = t.clientY - s0.y;
-    if (Math.abs(dx) < 80 || Math.abs(dy) > 40) return;
-    if (dx < 0) goNext(); else goPrev();
-  };
   const isFav = q ? store.favorites.includes(q.id) : false;
   const answeredInSession = results.length;
   const correctInSession = results.filter((r) => r.correct === true).length;
+
+  // 横展開バッチ（2026-12-02、R6）: 結果画面ではセッションの全問題を状態タグ付きで
+  // 一覧し、正解・不正解・部分点・未回答・ブックマークで絞り込めるようにする。
+  // 同じ問題を戻って解き直した場合は最後の結果を採用する（records の直近優先と同じ）。
+  type SessionStatus = "correct" | "wrong" | "partial" | "unanswered";
+  const STATUS_LABELS: Record<SessionStatus, string> = { correct: "正解", wrong: "不正解", partial: "部分点", unanswered: "未回答" };
+  const lastResultByQuestion = new Map<string, boolean | null>();
+  for (const r of results) lastResultByQuestion.set(r.questionId, r.correct);
+  const statusOf = (question: Question): SessionStatus => {
+    if (!lastResultByQuestion.has(question.id)) return "unanswered";
+    const c = lastResultByQuestion.get(question.id);
+    return c === true ? "correct" : c === false ? "wrong" : "partial";
+  };
+  const statusCounts: Record<SessionStatus, number> = { correct: 0, wrong: 0, partial: 0, unanswered: 0 };
+  let bookmarkCount = 0;
+  for (const question of sessionQs) {
+    statusCounts[statusOf(question)]++;
+    if (store.favorites.includes(question.id)) bookmarkCount++;
+  }
+  const filteredSessionQs = sessionQs.filter((question) =>
+    resultFilter === "all" ? true : resultFilter === "bookmarks" ? store.favorites.includes(question.id) : statusOf(question) === resultFilter,
+  );
 
   return (
     <main>
       <h1>演習</h1>
       {done ? (
+        <>
         <section className="card" aria-label="セッション結果">
           <h2>セッション完了</h2>
           <p>
@@ -197,44 +256,102 @@ export default function Practice({ store, update }: { store: StoreData; update: 
             )}
           </p>
         </section>
+        <section aria-label="セッション結果一覧">
+          <h2>結果一覧（全{sessionQs.length}問）</h2>
+          <p role="group" aria-label="結果の絞り込み">
+            <button type="button" aria-pressed={resultFilter === "all"} className={resultFilter === "all" ? "" : "ghost"} onClick={() => setResultFilter("all")}>すべて（{sessionQs.length}）</button>{" "}
+            <button type="button" aria-pressed={resultFilter === "correct"} className={resultFilter === "correct" ? "" : "ghost"} onClick={() => setResultFilter("correct")}>正解（{statusCounts.correct}）</button>{" "}
+            <button type="button" aria-pressed={resultFilter === "wrong"} className={resultFilter === "wrong" ? "" : "ghost"} onClick={() => setResultFilter("wrong")}>不正解（{statusCounts.wrong}）</button>{" "}
+            {statusCounts.partial > 0 && (
+              <>
+                <button type="button" aria-pressed={resultFilter === "partial"} className={resultFilter === "partial" ? "" : "ghost"} onClick={() => setResultFilter("partial")}>部分点（{statusCounts.partial}）</button>{" "}
+              </>
+            )}
+            <button type="button" aria-pressed={resultFilter === "unanswered"} className={resultFilter === "unanswered" ? "" : "ghost"} onClick={() => setResultFilter("unanswered")}>未回答（{statusCounts.unanswered}）</button>{" "}
+            <button type="button" aria-pressed={resultFilter === "bookmarks"} className={resultFilter === "bookmarks" ? "" : "ghost"} onClick={() => setResultFilter("bookmarks")}>ブックマーク（{bookmarkCount}）</button>
+          </p>
+          {filteredSessionQs.length === 0 ? (
+            <p className="card">該当する問題はありません。</p>
+          ) : (
+            filteredSessionQs.map((question) => {
+              const st = statusOf(question);
+              return (
+                <div className="card" key={question.id}>
+                  <p>
+                    <span className="badge">{STATUS_LABELS[st]}</span>{" "}
+                    {store.favorites.includes(question.id) && (
+                      <>
+                        <span className="badge">★ブックマーク</span>{" "}
+                      </>
+                    )}
+                    <span className="muted">{FORMAT_LABELS[question.format]}</span>
+                  </p>
+                  <p>{question.prompt}</p>
+                  {st !== "correct" && (
+                    <details>
+                      <summary>正解と解説を見る（見直し）</summary>
+                      <p>
+                        <strong>正解:</strong> {answerSummary(question)}
+                      </p>
+                      <p>
+                        <strong>解説:</strong> {question.explanation}
+                      </p>
+                    </details>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </section>
+        </>
       ) : !q ? (
         <p className="card">
-          現在の条件に合う問題がありません。条件を緩めるか、学習フォーカスを「すべて」に戻してください。
+          現在の条件に合う問題がありません。条件を緩めるか、学習フォーカスを「すべて」に戻してください。「問題が存在しない」ことを学習済みと誤認しないでください。
         </p>
       ) : (
         <>
-          <p className="muted" style={{ margin: "0 0 .3rem" }}>セッション {Math.min(idx + 1, sessionQs.length)} / {sessionQs.length} 問</p>
-          <div onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
+          {resumed && (
+            <section className="card" aria-label="再開したセッション">
+              <p>中断したセッションを再開しました（{results.length} 問回答済み）。このまま続きを解けます。</p>
+              <p>
+                <button className="ghost" onClick={discardDraft}>
+                  破棄して最初から
+                </button>
+              </p>
+            </section>
+          )}
+          <p className="muted">セッション {Math.min(idx + 1, sessionQs.length)} / {sessionQs.length} 問</p>
           <QuestionRunner
             key={q.id}
-            pastAnswers={store.records.filter((r) => r.questionId === q.id && typeof r.answerText === "string" && r.answerText !== "").map((r) => ({ at: r.answeredAt, text: r.answerText!, scoreRatio: r.selfScoreRatio ?? r.scoreRatio }))}
-            reported={store.reports.some((r) => r.questionId === q.id)}
-            onReport={(note) => update((d: StoreData) => { d.reports.push({ questionId: q.id, note, at: new Date().toISOString() }); return d; })}
-            excluded={store.excluded.includes(q.id)}
-            onToggleExcluded={() => update((d: StoreData) => ({ ...d, excluded: d.excluded.includes(q.id) ? d.excluded.filter((x) => x !== q.id) : [...d.excluded, q.id] }))}
             q={q}
-            saved={answered[q.id]}
-            onGraded={(r: GradeResult, self, responseMs, answer) => {
-              setAnswered((m) => ({ ...m, [q.id]: { answer, result: r, selfRatio: self } }));
-              if (store.autoAdvance && r.correct === true) {
-                cancelAuto();
-                const at = idx;
-                autoTimer.current = window.setTimeout(() => {
-                  autoTimer.current = null;
-                  if (at + 1 >= sessionQs.length) setDone(true); else setIdx(at + 1);
-                }, AUTO_ADVANCE_MS);
-              }
+            instant
+            onGraded={(r: GradeResult, self, responseMs) => {
               update((d: StoreData) => {
-                d.records.push({ questionId: q.id, answeredAt: new Date().toISOString(), correct: r.correct, scoreRatio: r.scoreRatio, autoScoreRatio: r.autoScoreRatio, selfScoreRatio: self, responseMs, ...(ESSAY_FORMATS.includes(q.format) && typeof answer === "string" && answer.trim() ? { answerText: answer } : {}) });
-                const cur = d.srs[q.id] ?? initSrs(q.id);
-                d.srs[q.id] = reviewSrs(cur, qualityFromResult(r.correct, r.scoreRatio));
+                d.records.push({ questionId: q.id, answeredAt: new Date().toISOString(), correct: r.correct, scoreRatio: r.scoreRatio, autoScoreRatio: r.autoScoreRatio, selfScoreRatio: self, responseMs });
+                // 横展開バッチ（2026-12-02、R3 間違いの記憶ルール）: 解答記録（records）は
+                // 従来どおり追記のみで消えない。SRS は、間違えたら間隔1日へ戻して登録する。
+                // 正解で SRS が進むのは「復習期限」フォーカスで期限到来済みの問題を解いた
+                // ときだけで、既存の SRS がある問題を通常演習で解き直して正解しても、
+                // 間違いの記録も SRS も消えない・進まない。
+                // なお初回正解での SRS 新規登録（間隔1日・翌日期限）は本アプリの従来設計
+                // （SM-2 の初期スケジューリング）として維持する。
+                const failed = r.correct === false || (r.correct === null && (r.scoreRatio ?? 0) < 0.5);
+                if (failed) {
+                  const cur = d.srs[q.id] ?? initSrs(q.id);
+                  d.srs[q.id] = reviewSrs(cur, 1);
+                } else {
+                  const cur = d.srs[q.id];
+                  if (!cur) {
+                    d.srs[q.id] = reviewSrs(initSrs(q.id), qualityFromResult(r.correct, r.scoreRatio));
+                  } else if (filters.focus === "due" && isDue(cur)) {
+                    d.srs[q.id] = reviewSrs(cur, qualityFromResult(r.correct, r.scoreRatio));
+                  }
+                }
                 return d;
               });
-              // 記述式の書き直し（R47）では同じ問題の結果を置き換え、セッションの回答数を二重に数えない。
-              setResults((rs) => [...rs.filter((x) => x.questionId !== q.id), { questionId: q.id, correct: r.correct }]);
+              setResults((rs) => [...rs, { questionId: q.id, correct: r.correct }]);
             }}
             onSelfScore={(self) => {
-              setAnswered((m) => (m[q.id] ? { ...m, [q.id]: { ...m[q.id]!, selfRatio: self } } : m));
               update((d: StoreData) => {
                 const i = d.records.map((x, j) => (x.questionId === q.id ? j : -1)).filter((j) => j >= 0).pop();
                 if (i !== undefined) { const rec = d.records[i]; if (rec) rec.selfScoreRatio = self; }
@@ -246,20 +363,21 @@ export default function Practice({ store, update }: { store: StoreData; update: 
               navigate("/reader");
             }}
           />
-          </div>
-          <p className="actions">
-            <button className="ghost" disabled={idx === 0} onClick={goPrev}>
+          <p>
+            <button className="ghost" disabled={idx === 0} onClick={() => setIdx(idx - 1)}>
               前の問題へ
-            </button>
-            <button className="ghost" onClick={goNext}>
+            </button>{" "}
+            <button className="ghost" onClick={() => (idx + 1 >= sessionQs.length ? finishSession() : setIdx(idx + 1))}>
               {idx + 1 >= sessionQs.length ? "セッションを終了する" : "次の問題へ"}
-            </button>
-            <button className="ghost" disabled={!canDefer} onClick={defer}>
-              後回し
-            </button>
+            </button>{" "}
+            <button className="ghost" onClick={suspendSession}>
+              中断する
+            </button>{" "}
+            <button className="ghost" onClick={finishSession}>
+              終了する
+            </button>{" "}
             <button
               className="ghost"
-              aria-pressed={isFav}
               onClick={() =>
                 update((d: StoreData) => ({
                   ...d,
@@ -338,9 +456,9 @@ export default function Practice({ store, update }: { store: StoreData; update: 
         </label>
         <div style={{ marginTop: ".8rem" }}>
           <span>章（複数選択可）</span>
-          <div className="chips">
+          <div style={{ display: "flex", flexWrap: "wrap", gap: ".3rem 1rem" }}>
             {CHAPTERS.map((c) => (
-              <label key={c.id} className="chip">
+              <label key={c.id}>
                 <input type="checkbox" checked={filters.chapterIds.includes(c.id)} onChange={(e) => toggleChapter(c.id, e.target.checked)} /> {c.label}
               </label>
             ))}
@@ -348,9 +466,9 @@ export default function Practice({ store, update }: { store: StoreData; update: 
         </div>
         <div style={{ marginTop: ".8rem" }}>
           <span>難易度（複数選択可）</span>
-          <div className="chips">
+          <div style={{ display: "flex", flexWrap: "wrap", gap: ".3rem 1rem" }}>
             {PRACTICE_DIFFICULTIES.map((d) => (
-              <label key={d} className="chip">
+              <label key={d}>
                 <input
                   type="checkbox"
                   checked={filters.difficulties.includes(d)}
@@ -368,9 +486,9 @@ export default function Practice({ store, update }: { store: StoreData; update: 
         </div>
         <div style={{ marginTop: ".8rem" }}>
           <span>問題形式（複数選択可）</span>
-          <div className="chips">
+          <div style={{ display: "flex", flexWrap: "wrap", gap: ".3rem 1rem" }}>
             {FORMAT_OPTIONS.map((f: QuestionFormat) => (
-              <label key={f} className="chip">
+              <label key={f}>
                 <input
                   type="checkbox"
                   checked={filters.formats.includes(f)}

@@ -29,6 +29,20 @@ describe("store sanitize (C-12)", () => {
     expect(s.reader.highlights).toEqual({});
     expect(Object.keys(s.srs)).toEqual(["q1"]);
   });
+  it("横展開バッチ（2026-12-02）: 中断セッションと単語ブックマークは保持され、欠けた旧データは既定値で補完される", () => {
+    const s = sanitizeStore({
+      practiceDraft: { questionIds: ["q1"], idx: 0 },
+      cardDraft: { seed: "1", i: 0 },
+      cardBookmarks: ["card-term-1", 42, "card-term-2"],
+    });
+    expect(s.practiceDraft).toEqual({ questionIds: ["q1"], idx: 0 });
+    expect(s.cardDraft).toEqual({ seed: "1", i: 0 });
+    expect(s.cardBookmarks).toEqual(["card-term-1", "card-term-2"]);
+    const legacy = sanitizeStore({ records: [] });
+    expect(legacy.practiceDraft).toBeNull();
+    expect(legacy.cardDraft).toBeNull();
+    expect(legacy.cardBookmarks).toEqual([]);
+  });
   it("reader の部分欠落（highlights なし）でも既定値で補完される", () => {
     const s = sanitizeStore({ reader: { sectionId: "ch2-1" } });
     expect(s.reader.highlights).toEqual({});
